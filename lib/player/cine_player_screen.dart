@@ -496,7 +496,7 @@ class _CinePlayerScreenState extends State<CinePlayerScreen> with WidgetsBinding
             fit: StackFit.expand,
             children: [
               _buildVideoSurface(),
-              if (_ctrl.brightness < 0.99)
+              if (!_ctrl.usesSystemHardwareControls && _ctrl.brightness < 0.99)
                 IgnorePointer(
                   child: ColoredBox(
                     color: Colors.black.withAlpha(((1.0 - _ctrl.brightness) * 200).round().clamp(0, 200)),
@@ -509,6 +509,7 @@ class _CinePlayerScreenState extends State<CinePlayerScreen> with WidgetsBinding
                   _ctrl.stepSeek(isLeft ? -10 : 10);
                   _flashSeek(isLeft);
                 },
+                onVerticalDragBegin: () => unawaited(_ctrl.syncDeviceControls()),
                 onBrightnessDelta: (d) {
                   _ctrl.setBrightness(_ctrl.brightness + d);
                   _flashHud(brightness: true);
@@ -652,7 +653,9 @@ class _CinePlayerScreenState extends State<CinePlayerScreen> with WidgetsBinding
                   left: false,
                   icon: _ctrl.volume <= 0.01 ? Icons.volume_off_rounded : Icons.volume_up_rounded,
                   value: _ctrl.volume,
-                  label: '${(_ctrl.volume * 100 * _ctrl.audioBoost).round()}%',
+                  label: _ctrl.usesSystemHardwareControls
+                      ? '${(_ctrl.volume * 100).round()}%'
+                      : '${(_ctrl.volume * 100 * _ctrl.audioBoost).round()}%',
                 ),
               ValueListenableBuilder<Duration>(
                 valueListenable: _ctrl.posNotifier,
