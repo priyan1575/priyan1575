@@ -13,7 +13,6 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_displaymode/flutter_displaymode.dart';
 import 'package:flutter_foreground_task/flutter_foreground_task.dart' as fft;
-import 'package:open_filex/open_filex.dart';
 import 'package:http/http.dart' as http;
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
@@ -1913,7 +1912,7 @@ class ResolvePreloadCache {
 
 /// In-app updater: downloads the new APK inside the app and opens the Android installer.
 class AppUpdater {
-  static bool _busy = false;
+  static const MethodChannel _ch = MethodChannel('cinevault/media3_probe');
   static bool promptShown = false;
 
   static bool isNewer(String latest, String current) {
@@ -1934,92 +1933,41 @@ class AppUpdater {
     return false;
   }
 
-  static Future<void> install(BuildContext context, String apkUrl) async {
-    if (!Platform.isAndroid) {
-      await launchUrl(Uri.parse(apkUrl), mode: LaunchMode.externalApplication);
-      return;
-    }
-    if (_busy) return;
-    _busy = true;
-    final ValueNotifier<double> progress = ValueNotifier<double>(0);
-    final ValueNotifier<String> status = ValueNotifier<String>('Starting download...');
-    bool dialogOpen = true;
-    showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => PopScope(
-        canPop: false,
-        child: AlertDialog(
-          backgroundColor: const Color(0xFF141824),
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(22)),
-          title: const Text('Updating CineVault'),
-          content: ValueListenableBuilder<double>(
-            valueListenable: progress,
-            builder: (_, v, __) => Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                LinearProgressIndicator(value: v > 0 ? v : null, minHeight: 6),
-                const SizedBox(height: 12),
-                ValueListenableBuilder<String>(
-                  valueListenable: status,
-                  builder: (_, s, __) => Text(s, style: const TextStyle(fontSize: 13)),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-    void closeDialog() {
-      if (dialogOpen && context.mounted) {
-        dialogOpen = false;
-        Navigator.of(context, rootNavigator: true).pop();
-      }
-    }
-
-    HttpClient? client;
+  static Future<void> initBackgroundChecks() async {
+    if (!Platform.isAndroid) return;
     try {
-      final dir = await getTemporaryDirectory();
-      final File file = File('${dir.path}/cinevault_update.apk');
-      if (await file.exists()) await file.delete();
-      client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
-      final req = await client.getUrl(Uri.parse(apkUrl));
-      req.headers.set(HttpHeaders.userAgentHeader, 'CineVault-Updater');
-      final res = await req.close();
-      final String ctype = res.headers.contentType?.mimeType ?? '';
-      if (res.statusCode != 200 || ctype.contains('text/html')) {
-        throw Exception('Link is not a direct APK download');
-      }
-      final int total = res.contentLength;
-      final IOSink sink = file.openWrite();
-      int got = 0;
-      await for (final chunk in res.timeout(const Duration(seconds: 40))) {
-        sink.add(chunk);
-        got += chunk.length;
-        if (total > 0) {
-          progress.value = got / total;
-          status.value = 'Downloading ${(got / 1048576).toStringAsFixed(1)} / ${(total / 1048576).toStringAsFixed(1)} MB';
-        } else {
-          status.value = 'Downloading ${(got / 1048576).toStringAsFixed(1)} MB';
-        }
-      }
-      await sink.flush();
-      await sink.close();
-      client.close();
-      if (got < 2 * 1024 * 1024) throw Exception('Downloaded file is too small');
-      status.value = 'Opening installer...';
-      closeDialog();
-      await OpenFilex.open(file.path, type: 'application/vnd.android.package-archive');
+      await _ch.invokeMethod<void>('requestNotificationPermission');
+      await _ch.invokeMethod<void>('scheduleUpdateCheck');
+    } catch (_) {}
+  }
+
+  static Future<void> notifyIfNewer(String latest, String notes, String apkUrl) async {
+    if (!Platform.isAndroid || latest.isEmpty || apkUrl.isEmpty) return;
+    if (!isNewer(latest, APP_VERSION)) return;
+    try {
+      final p = await SharedPreferences.getInstance();
+      final lastNotified = p.getString('last_notified_update_ver') ?? '';
+      if (lastNotified == latest) return;
+      await p.setString('last_notified_update_ver', latest);
+      await _ch.invokeMethod<void>('showUpdateNotification', {
+        'version': latest,
+        'notes': notes.isNotEmpty ? notes : 'New CineVault v$latest is ready to download.',
+        'apkUrl': apkUrl,
+      });
+    } catch (_) {}
+  }
+
+  /// Opens the release APK link directly in the system browser (avoids REQUEST_INSTALL_PACKAGES Play Protect flag).
+  static Future<void> install(BuildContext context, String apkUrl) async {
+    if (apkUrl.isEmpty) return;
+    try {
+      await launchUrl(Uri.parse(apkUrl), mode: LaunchMode.externalApplication);
     } catch (_) {
-      client?.close(force: true);
-      closeDialog();
-      // Fallback: let the browser download it
-      try {
-        await launchUrl(Uri.parse(apkUrl), mode: LaunchMode.externalApplication);
-      } catch (_) {}
-    } finally {
-      _busy = false;
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not open update download link')),
+        );
+      }
     }
   }
 }
@@ -7110,6 +7058,7 @@ class _RootGateState extends State<RootGate>
       CloudSyncEngine.instance.pullAndMerge(),
     ]);
     if (mounted) setState(() {});
+    unawaited(AppUpdater.initBackgroundChecks());
     BuzzKeepAliveEngine.runSilentPing();
     DiskCacheHelper.enforceLimit(_cacheLimitMb);
   }
@@ -7269,6 +7218,14 @@ class _RootGateState extends State<RootGate>
         final changed = encoded != _lastCatalogSig;
         _lastCatalogSig = encoded;
 
+        if (serverSettings.isNotEmpty) {
+          final latestVer = toStrSafe(serverSettings['latest_version']);
+          final apkLink = toStrSafe(serverSettings['apk_url']);
+          final updNotes = toStrSafe(serverSettings['update_notes'], 'New CineVault update ready');
+          if (latestVer.isNotEmpty && apkLink.isNotEmpty) {
+            unawaited(AppUpdater.notifyIfNewer(latestVer, updNotes, apkLink));
+          }
+        }
         if (mounted && (changed || forceManual || _catalog.isEmpty)) {
           setState(() {
             _blocked = false;
@@ -7977,6 +7934,7 @@ class _MainShellState extends State<MainShell> {
     AppUpdater.promptShown = true;
     final bool force = isTruthyFlag(widget.settings['force_update']);
     final String notes = toStrSafe(widget.settings['update_notes'], 'New version ready');
+    unawaited(AppUpdater.notifyIfNewer(latest, notes, apkUrl));
     showDialog<void>(
       context: context,
       barrierDismissible: !force,
