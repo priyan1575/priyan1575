@@ -4,6 +4,7 @@ class PlayerGestureLayer extends StatefulWidget {
   final bool locked;
   final VoidCallback onSingleTap;
   final ValueChanged<bool> onDoubleTapSide;
+  final VoidCallback? onVerticalDragBegin;
   final ValueChanged<double> onBrightnessDelta;
   final ValueChanged<double> onVolumeDelta;
   final VoidCallback onHorizontalScrubStart;
@@ -17,6 +18,7 @@ class PlayerGestureLayer extends StatefulWidget {
     required this.locked,
     required this.onSingleTap,
     required this.onDoubleTapSide,
+    this.onVerticalDragBegin,
     required this.onBrightnessDelta,
     required this.onVolumeDelta,
     required this.onHorizontalScrubStart,
@@ -53,6 +55,9 @@ class _PlayerGestureLayerState extends State<PlayerGestureLayer> {
         final size = MediaQuery.sizeOf(context);
         _ignoreEdgeGesture = d.globalPosition.dy < 44 || d.globalPosition.dy > size.height - 44;
         _draggingLeft = d.globalPosition.dx < size.width / 2;
+        if (!widget.locked && !_ignoreEdgeGesture) {
+          widget.onVerticalDragBegin?.call();
+        }
       },
       onVerticalDragUpdate: (d) {
         if (widget.locked || _ignoreEdgeGesture) return;
