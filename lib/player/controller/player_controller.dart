@@ -196,13 +196,23 @@ class CinePlayerController extends ChangeNotifier {
 
   Duration? _pendingSeek;
   bool _seekApplied = false;
+  bool _seekingNow = false;
   bool _openingMedia = false;
+  bool _newStreamDurationSeen = false;
+  bool _hasCompletedFirstFrameOnce = false;
   int _lastGoodPosSec = 0;
+  int _lastKnownDurSec = 0;
+  int _seekAttempts = 0;
+  int _nativeResumeSeekRetries = 0;
+  int _lastNativeResumeSeekMs = 0;
+  DateTime? _resumeGuardUntil;
   int _openGen = 0;
   Timer? _progressSaveTimer;
   Timer? _stepSeekTimer;
   int? _pendingStepSeekSec;
   int _lastVolSendMs = 0;
+  int _lastBrSendMs = 0;
+  bool get usesSystemHardwareControls => Platform.isAndroid && !DeviceEnv.isTv;
 
   late final List<PlayerChapterMarker> chapters;
 
@@ -313,6 +323,7 @@ class CinePlayerController extends ChangeNotifier {
     }
     if (Platform.isAndroid && !DeviceEnv.isTv) {
       unawaited(FlutterDisplayMode.setHighRefreshRate().catchError((_) {}));
+      unawaited(syncDeviceControls());
     }
     await _bootstrapEngine();
     _progressSaveTimer = Timer.periodic(const Duration(seconds: 2), (_) => persistProgressNow());
@@ -420,11 +431,27 @@ class CinePlayerController extends ChangeNotifier {
     }
   }
 
+  void _clearResumeGuard() {
+    final hadPending = _pendingSeek != null && !_seekApplied;
+    _pendingSeek = null;
+    _seekApplied = true;
+    _resumeGuardUntil = null;
+    _nativeResumeSeekRetries = 0;
+    _applyBoostedVolume();
+    if (hadPending) _notify();
+  }
+
   Future<dynamic> _handleNativeCall(MethodCall call) async {
     if (_disposed || !_useNativeMedia3) return null;
     switch (call.method) {
       case 'onState':
+        // Ignore stale ticks from previous quality/stream while opening a new one!
+        if (_openingMedia) return null;
         final args = toMapSafe(call.arguments);
+        if (args.containsKey('openGen')) {
+          final incomingGen = toIntSafe(args['openGen'], _openGen);
+          if (incomingGen != _openGen) return null;
+        }
         final posMs = toIntSafe(args['posMs'], 0);
         final bufMs = toIntSafe(args['bufferedMs'], posMs);
         final durMs = toIntSafe(args['durMs'], 0);
@@ -443,21 +470,46 @@ class CinePlayerController extends ChangeNotifier {
 
         bool pendingCleared = false;
         if (_pendingSeek != null && !_seekApplied) {
-          final targetMs = _pendingSeek!.inMilliseconds;
-          if (durMs > 0 && ((posMs - targetMs).abs() <= 15000 || (!isBuffering && posMs > 500))) {
+          final rawTargetMs = _pendingSeek!.inMilliseconds;
+          final clampedTargetMs = durMs > 0
+              ? min(rawTargetMs, max(0, durMs - 2000))
+              : rawTargetMs;
+          if (durMs > 0 && (clampedTargetMs <= 2000 || (posMs - clampedTargetMs).abs() <= 15000)) {
             _pendingSeek = null;
             _seekApplied = true;
+            _resumeGuardUntil = null;
+            _nativeResumeSeekRetries = 0;
             pendingCleared = true;
+          } else if (_resumeGuardUntil != null && DateTime.now().isAfter(_resumeGuardUntil!)) {
+            _pendingSeek = null;
+            _seekApplied = true;
+            _resumeGuardUntil = null;
+            pendingCleared = true;
+          } else if (durMs > 0 &&
+              !isBuffering &&
+              _nativeResumeSeekRetries < 4 &&
+              (posMs - clampedTargetMs).abs() > 15000) {
+            final nowMs = DateTime.now().millisecondsSinceEpoch;
+            if (nowMs - _lastNativeResumeSeekMs >= 800) {
+              _nativeResumeSeekRetries++;
+              _lastNativeResumeSeekMs = nowMs;
+              _nativeChannel
+                  ?.invokeMethod<void>('seek', {'posMs': clampedTargetMs})
+                  .catchError((_) {});
+            }
           }
         }
         final waitingForResume = _pendingSeek != null &&
             !_seekApplied &&
-            (posMs - _pendingSeek!.inMilliseconds).abs() > 15000;
+            (durMs <= 0 || (posMs - min(_pendingSeek!.inMilliseconds, max(0, durMs - 2000))).abs() > 15000);
 
         if (!waitingForResume && newPos.inSeconds > 0) {
           _lastGoodPosSec = newPos.inSeconds;
         }
-        if (durMs > 0) durNotifier.value = newDur;
+        if (durMs > 0) {
+          durNotifier.value = newDur;
+          if (newDur.inSeconds >= 20) _lastKnownDurSec = newDur.inSeconds;
+        }
         if (!waitingForResume) {
           posNotifier.value = newPos;
           bufNotifier.value = newBuf;
@@ -542,6 +594,7 @@ class CinePlayerController extends ChangeNotifier {
                 headers: relayHeaders,
                 startMs: startMs,
                 sniSplit: false,
+                openGen: _openGen,
               ));
               _armStallWatchdog();
               return null;
@@ -564,6 +617,7 @@ class CinePlayerController extends ChangeNotifier {
     required Map<String, String> headers,
     required int startMs,
     required bool sniSplit,
+    required int openGen,
   }) async {
     await _nativeChannel?.invokeMethod<void>('open', {
       'url': url,
@@ -571,11 +625,12 @@ class CinePlayerController extends ChangeNotifier {
       'headers': headers,
       'startMs': startMs,
       'rate': _isHold2x ? 2.0 : _rate,
-      'volume': (_volume * 100.0 * _audioBoost).clamp(0.0, 200.0).round(),
+      'volume': ((usesSystemHardwareControls ? 1.0 : _volume) * 100.0 * _audioBoost).clamp(0.0, 200.0).round(),
       'fit': _fitKey,
       'subSize': _subStyle.fontSize,
       'subColor': _subStyle.textColorHex,
       'sniSplit': sniSplit,
+      'openGen': openGen,
     });
     applySubtitleStyle(_subStyle, persist: false);
   }
@@ -688,14 +743,58 @@ class CinePlayerController extends ChangeNotifier {
     }
   }
 
+  Future<void> syncDeviceControls() async {
+    if (!usesSystemHardwareControls) return;
+    try {
+      final vol = await _probeChannel.invokeMethod<num>('getMediaVolume');
+      final br = await _probeChannel.invokeMethod<num>('getScreenBrightness');
+      if (_disposed) return;
+      bool changed = false;
+      if (vol != null) {
+        final v = vol.toDouble().clamp(0.0, 1.0);
+        if ((v - _volume).abs() > 0.01) {
+          _volume = v;
+          changed = true;
+        }
+      }
+      if (br != null) {
+        final b = br.toDouble().clamp(0.01, 1.0);
+        if ((b - _brightness).abs() > 0.01) {
+          _brightness = b;
+          changed = true;
+        }
+      }
+      if (changed) _notify();
+    } catch (_) {}
+  }
+
   void setBrightness(double next) {
-    _brightness = next.clamp(0.15, 1.0);
+    _brightness = next.clamp(usesSystemHardwareControls ? 0.01 : 0.15, 1.0);
+    if (usesSystemHardwareControls) {
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      if (nowMs - _lastBrSendMs >= 16) {
+        _lastBrSendMs = nowMs;
+        _probeChannel
+            .invokeMethod<void>('setScreenBrightness', {'value': _brightness})
+            .catchError((_) {});
+      }
+    }
     _notify();
   }
 
   void setVolume(double next) {
     _volume = next.clamp(0.0, 1.0);
-    _applyBoostedVolume();
+    if (usesSystemHardwareControls) {
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      if (nowMs - _lastVolSendMs >= 35) {
+        _lastVolSendMs = nowMs;
+        _probeChannel
+            .invokeMethod<void>('setMediaVolume', {'value': _volume})
+            .catchError((_) {});
+      }
+    } else {
+      _applyBoostedVolume();
+    }
     _notify();
   }
 
@@ -708,13 +807,13 @@ class CinePlayerController extends ChangeNotifier {
   }
 
   void _applyBoostedVolume() {
-    final rawPct = (_volume * 100.0 * _audioBoost).clamp(0.0, 200.0).toDouble();
+    final double base = usesSystemHardwareControls ? 1.0 : _volume;
+    final rawPct = (base * 100.0 * _audioBoost).clamp(0.0, 200.0).toDouble();
     if (_useNativeMedia3) {
-      final normVol = (_volume * min(1.35, _audioBoost)).clamp(0.0, 1.0).toDouble();
-      final nowMs = DateTime.now().millisecondsSinceEpoch;
-      if (nowMs - _lastVolSendMs < 40) return;
-      _lastVolSendMs = nowMs;
-      _nativeChannel?.invokeMethod<void>('setVolume', {'volume': (normVol * 100.0).round()}).catchError((_) {});
+      final int sendVol = usesSystemHardwareControls
+          ? (100.0 * _audioBoost).round().clamp(100, 200)
+          : (_volume * min(1.35, _audioBoost) * 100.0).round().clamp(0, 135);
+      _nativeChannel?.invokeMethod<void>('setVolume', {'volume': sendVol}).catchError((_) {});
     } else {
       _player?.setVolume(rawPct);
     }
@@ -789,9 +888,20 @@ class CinePlayerController extends ChangeNotifier {
       _notify();
       return;
     }
-    final liveSec = posNotifier.value.inSeconds > 2 ? posNotifier.value.inSeconds : _lastGoodPosSec;
+    int liveSec = 0;
+    if (_pendingSeek != null && !_seekApplied) {
+      liveSec = _pendingSeek!.inSeconds;
+    } else if (!_useNativeMedia3 && !_openingMedia && (_player?.state.position.inSeconds ?? 0) > 2) {
+      liveSec = _player!.state.position.inSeconds;
+    } else if (posNotifier.value.inSeconds > 2) {
+      liveSec = posNotifier.value.inSeconds;
+    } else {
+      liveSec = _lastGoodPosSec;
+    }
     final resumePos = liveSec > 2 ? Duration(seconds: liveSec) : null;
     if (resumePos != null) {
+      posNotifier.value = resumePos;
+      _lastGoodPosSec = liveSec;
       persistProgressNow(overridePos: resumePos, overrideVarIdx: targetIdx);
     }
     unawaited(openEpisode(_epIdx, variantIdx: targetIdx, resumeAt: resumePos));
@@ -880,10 +990,19 @@ class CinePlayerController extends ChangeNotifier {
       }
     }
 
+    final int requestedStartMs =
+        (targetResume != null && targetResume.inSeconds > 2) ? targetResume.inMilliseconds : 0;
+
     _openingMedia = true;
+    _newStreamDurationSeen = false;
     final myGen = ++_openGen;
-    _pendingSeek = (targetResume != null && targetResume.inSeconds > 2) ? targetResume : null;
+    _seekAttempts = 0;
+    _seekingNow = false;
+    _nativeResumeSeekRetries = 0;
+    _lastNativeResumeSeekMs = 0;
+    _pendingSeek = requestedStartMs > 2000 ? Duration(milliseconds: requestedStartMs) : null;
     _seekApplied = _pendingSeek == null;
+    _resumeGuardUntil = _pendingSeek != null ? DateTime.now().add(const Duration(seconds: 25)) : null;
     _lastGoodPosSec = _pendingSeek?.inSeconds ?? 0;
     _detectedHdrTag = '';
     durNotifier.value = Duration.zero;
@@ -944,18 +1063,26 @@ class CinePlayerController extends ChangeNotifier {
       quality: variant.qualityLabel,
     ));
 
+    // Re-assert pending resume state using immutable requestedStartMs (prevents stale ticks from wiping it!)
+    _pendingSeek = requestedStartMs > 2000 ? Duration(milliseconds: requestedStartMs) : null;
+    _seekApplied = _pendingSeek == null;
+    _resumeGuardUntil = _pendingSeek != null ? DateTime.now().add(const Duration(seconds: 25)) : null;
+
     if (_useNativeMedia3 && _nativeChannel != null) {
-      _openingMedia = false;
       try {
         await _openNativeChannel(
           url: target.url,
           cacheKey: variant.directUrl,
           headers: target.headers,
-          startMs: _pendingSeek?.inMilliseconds ?? 0,
+          startMs: requestedStartMs,
           sniSplit: target.sniSplit,
+          openGen: myGen,
         );
+        if (_disposed || myGen != _openGen) return;
+        _openingMedia = false;
         _armStallWatchdog();
       } catch (_) {
+        _openingMedia = false;
         await _fallbackToMediaKit();
       }
       return;
@@ -964,23 +1091,169 @@ class CinePlayerController extends ChangeNotifier {
     await _ensureMediaKitInitialized();
     final p = _player;
     if (p == null || _disposed || myGen != _openGen) return;
+    if (_pendingSeek != null && _pendingSeek!.inSeconds > 2) {
+      await p.setVolume(0);
+    }
     await p.open(Media(target.url, httpHeaders: target.headers));
     if (_disposed || myGen != _openGen) return;
     _openingMedia = false;
-    if (_pendingSeek != null && _pendingSeek!.inSeconds > 2) {
-      unawaited(p.seek(_pendingSeek!));
-      _seekApplied = true;
-      _pendingSeek = null;
+    final postDur = p.state.duration;
+    if (postDur.inSeconds > 0) {
+      durNotifier.value = postDur;
+      if (postDur.inSeconds >= 20) _lastKnownDurSec = postDur.inSeconds;
+      _newStreamDurationSeen = true;
     }
+    if (_pendingSeek == null || _seekApplied) {
+      _applyBoostedVolume();
+    }
+    await p.setRate(_isHold2x ? 2.0 : _rate);
     _armStallWatchdog();
+    if (_pendingSeek != null && !_seekApplied && !_seekingNow) {
+      unawaited(_tryExecutePendingSeek());
+    }
+  }
+
+  Future<void> _tryExecutePendingSeek() async {
+    final player = _player;
+    final controller = _videoController;
+    final target = _pendingSeek;
+    if (_disposed ||
+        _useNativeMedia3 ||
+        player == null ||
+        controller == null ||
+        target == null ||
+        _seekApplied ||
+        _seekingNow ||
+        _openingMedia) {
+      return;
+    }
+
+    _seekingNow = true;
+    final int myGen = _openGen;
+    _resumeGuardUntil ??= DateTime.now().add(const Duration(seconds: 30));
+
+    try {
+      int loadWait = 0;
+      while (!_disposed &&
+          myGen == _openGen &&
+          _pendingSeek != null &&
+          !_seekApplied &&
+          loadWait < 150) {
+        final liveDur = player.state.duration;
+        if (!_openingMedia && liveDur.inSeconds > 0) {
+          durNotifier.value = liveDur;
+          if (liveDur.inSeconds >= 20) _lastKnownDurSec = liveDur.inSeconds;
+          _newStreamDurationSeen = true;
+        }
+        final livePosMs = player.state.position.inMilliseconds;
+        if (_newStreamDurationSeen && durNotifier.value.inSeconds > 0) {
+          if (livePosMs > 120 || (!_buffering && loadWait >= 6) || loadWait >= 25) {
+            break;
+          }
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        loadWait++;
+      }
+
+      if (_disposed || myGen != _openGen || _pendingSeek == null || _seekApplied || durNotifier.value.inSeconds <= 0) {
+        return;
+      }
+
+      final safeSec = target.inSeconds.clamp(0, max(0, durNotifier.value.inSeconds - 2)).toInt();
+      if (safeSec <= 2) {
+        _clearResumeGuard();
+        return;
+      }
+      final safeDur = Duration(seconds: safeSec);
+
+      if (!_hasCompletedFirstFrameOnce) {
+        try {
+          await controller.waitUntilFirstFrameRendered.timeout(const Duration(milliseconds: 1500));
+        } catch (_) {}
+        _hasCompletedFirstFrameOnce = true;
+      }
+
+      if (_disposed || myGen != _openGen || _pendingSeek == null || _seekApplied) return;
+
+      while (!_disposed &&
+          myGen == _openGen &&
+          _pendingSeek != null &&
+          !_seekApplied &&
+          _seekAttempts < 5 &&
+          (_resumeGuardUntil == null || DateTime.now().isBefore(_resumeGuardUntil!))) {
+        final curSec = player.state.position.inSeconds;
+        if ((curSec - safeSec).abs() <= 14) {
+          await Future<void>.delayed(const Duration(milliseconds: 450));
+          if (_disposed || myGen != _openGen || _pendingSeek == null || _seekApplied) return;
+          final verifySec = player.state.position.inSeconds;
+          if ((verifySec - safeSec).abs() <= 16) {
+            _lastGoodPosSec = verifySec;
+            posNotifier.value = player.state.position;
+            _clearResumeGuard();
+            unawaited(() async {
+              await Future<void>.delayed(const Duration(milliseconds: 1500));
+              if (_disposed || myGen != _openGen || _openingMedia) return;
+              final lateSec = player.state.position.inSeconds;
+              if (safeSec > 20 && lateSec < 5) {
+                await player.seek(safeDur);
+                _lastGoodPosSec = safeSec;
+                posNotifier.value = safeDur;
+              }
+            }());
+            return;
+          }
+        }
+
+        _seekAttempts++;
+        _stallWatchdogTimer?.cancel();
+        posNotifier.value = safeDur;
+
+        if (_seekAttempts >= 2) {
+          try {
+            final np = player.platform as dynamic;
+            await np.command(<String>['seek', '$safeSec', 'absolute', 'keyframes']);
+          } catch (_) {
+            await player.seek(safeDur);
+          }
+        } else {
+          await player.seek(safeDur);
+        }
+
+        int settleWait = 0;
+        while (!_disposed && myGen == _openGen && _pendingSeek != null && settleWait < 25) {
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+          settleWait++;
+          final liveSec = player.state.position.inSeconds;
+          if ((liveSec - safeSec).abs() <= 14) break;
+          if (settleWait >= 8 && !_buffering && (liveSec - safeSec).abs() > 16) break;
+        }
+      }
+
+      if (myGen == _openGen) {
+        _clearResumeGuard();
+        final finalPos = player.state.position;
+        if (finalPos.inSeconds > 0) _lastGoodPosSec = finalPos.inSeconds;
+        posNotifier.value = finalPos;
+      }
+    } finally {
+      _seekingNow = false;
+      if (myGen == _openGen && _seekApplied) {
+        _applyBoostedVolume();
+      }
+    }
   }
 
   Future<void> _openOfflineInMedia3({Duration? resumeAt}) async {
     final path = offlineFilePath;
     if (path == null || _nativeChannel == null) return;
+    final myGen = ++_openGen;
+    _openingMedia = true;
     final startMs = (resumeAt != null && resumeAt.inSeconds > 2) ? resumeAt.inMilliseconds : 0;
-    _pendingSeek = startMs > 0 ? resumeAt : null;
+    _pendingSeek = startMs > 2000 ? resumeAt : null;
     _seekApplied = _pendingSeek == null;
+    _resumeGuardUntil = _pendingSeek != null ? DateTime.now().add(const Duration(seconds: 25)) : null;
+    _nativeResumeSeekRetries = 0;
+    _lastNativeResumeSeekMs = 0;
     _lastOpenedUrl = path;
     _lastOpenedHeaders = const {};
     durNotifier.value = Duration.zero;
@@ -990,8 +1263,17 @@ class CinePlayerController extends ChangeNotifier {
     _playing = true;
     _notify();
     try {
-      await _openNativeChannel(url: path, cacheKey: path, headers: const {}, startMs: startMs, sniSplit: false);
+      await _openNativeChannel(
+        url: path,
+        cacheKey: path,
+        headers: const {},
+        startMs: startMs,
+        sniSplit: false,
+        openGen: myGen,
+      );
+      _openingMedia = false;
     } catch (_) {
+      _openingMedia = false;
       await _fallbackToMediaKit();
     }
   }
@@ -1000,13 +1282,23 @@ class CinePlayerController extends ChangeNotifier {
     final path = offlineFilePath;
     final p = _player;
     if (path == null || p == null) return;
+    final myGen = ++_openGen;
+    _openingMedia = true;
+    _newStreamDurationSeen = false;
+    _pendingSeek = (resumeAt != null && resumeAt.inSeconds > 2) ? resumeAt : null;
+    _seekApplied = _pendingSeek == null;
+    _seekAttempts = 0;
+    _seekingNow = false;
+    _resumeGuardUntil = _pendingSeek != null ? DateTime.now().add(const Duration(seconds: 25)) : null;
     _routeBadge = 'OFFLINE VAULT';
     _buffering = true;
     _playing = true;
     _notify();
     await p.open(Media(path));
-    if (resumeAt != null && resumeAt.inSeconds > 2) {
-      await p.seek(resumeAt);
+    if (_disposed || myGen != _openGen) return;
+    _openingMedia = false;
+    if (_pendingSeek != null && !_seekApplied && !_seekingNow) {
+      unawaited(_tryExecutePendingSeek());
     }
   }
 
@@ -1038,8 +1330,21 @@ class CinePlayerController extends ChangeNotifier {
     if (offlineFilePath != null) {
       await _openOfflineInMediaKit(resumeAt: resumeDur);
     } else if (_lastOpenedUrl.isNotEmpty && _player != null) {
+      final myGen = ++_openGen;
+      _openingMedia = true;
+      _newStreamDurationSeen = false;
+      _pendingSeek = resumeDur;
+      _seekApplied = _pendingSeek == null;
+      _seekAttempts = 0;
+      _seekingNow = false;
+      _resumeGuardUntil = _pendingSeek != null ? DateTime.now().add(const Duration(seconds: 25)) : null;
+      if (_pendingSeek != null) await _player!.setVolume(0);
       await _player!.open(Media(_lastOpenedUrl, httpHeaders: _lastOpenedHeaders));
-      if (resumeDur != null) await _player!.seek(resumeDur);
+      if (_disposed || myGen != _openGen) return;
+      _openingMedia = false;
+      if (_pendingSeek != null && !_seekApplied && !_seekingNow) {
+        unawaited(_tryExecutePendingSeek());
+      }
     } else {
       await openEpisode(_epIdx, variantIdx: _varIdx, resumeAt: resumeDur);
     }
@@ -1074,15 +1379,30 @@ class CinePlayerController extends ChangeNotifier {
     }
 
     player.stream.position.listen((d) {
-      if (_disposed || _useNativeMedia3) return;
+      if (_disposed || _useNativeMedia3 || _openingMedia) return;
+      final waiting = _pendingSeek != null && !_seekApplied;
+      if (waiting) {
+        if (!_seekingNow && durNotifier.value.inSeconds > 0) {
+          unawaited(_tryExecutePendingSeek());
+        }
+        return;
+      }
       posNotifier.value = d;
       if (d.inSeconds > 0) _lastGoodPosSec = d.inSeconds;
     });
     player.stream.buffer.listen((d) {
-      if (!_disposed && !_useNativeMedia3) bufNotifier.value = d;
+      if (!_disposed && !_useNativeMedia3 && !_openingMedia) bufNotifier.value = d;
     });
     player.stream.duration.listen((d) {
-      if (!_disposed && !_useNativeMedia3 && d.inSeconds > 0) durNotifier.value = d;
+      if (_disposed || _useNativeMedia3 || _openingMedia) return;
+      if (d.inSeconds > 0) {
+        durNotifier.value = d;
+        if (d.inSeconds >= 20) _lastKnownDurSec = d.inSeconds;
+        _newStreamDurationSeen = true;
+        if (_pendingSeek != null && !_seekApplied && !_seekingNow) {
+          unawaited(_tryExecutePendingSeek());
+        }
+      }
     });
     player.stream.playing.listen((v) {
       if (_disposed || _useNativeMedia3 || _playing == v) return;
@@ -1221,10 +1541,26 @@ class CinePlayerController extends ChangeNotifier {
 
   void persistProgressNow({Duration? overridePos, int? overrideVarIdx}) {
     if (offlineFilePath != null) return;
-    final durSec = durNotifier.value.inSeconds;
-    final posSec = overridePos?.inSeconds ?? (posNotifier.value.inSeconds > 2 ? posNotifier.value.inSeconds : _lastGoodPosSec);
+    final durSec = durNotifier.value.inSeconds >= 20 ? durNotifier.value.inSeconds : _lastKnownDurSec;
+    final bool pendingActive = _pendingSeek != null && !_seekApplied;
+    int posSec = overridePos?.inSeconds ?? 0;
+    if (posSec <= 0) {
+      if (pendingActive) {
+        posSec = _pendingSeek!.inSeconds;
+      } else if (!_useNativeMedia3 && !_openingMedia && (_player?.state.position.inSeconds ?? 0) > 2) {
+        posSec = _player!.state.position.inSeconds;
+      } else if (posNotifier.value.inSeconds > 2) {
+        posSec = posNotifier.value.inSeconds;
+      } else {
+        posSec = _lastGoodPosSec;
+      }
+    }
     if (durSec < 20 || posSec < 3) return;
     final ep = _currentEpisode;
+    final int saveVarIdx = overrideVarIdx ?? _varIdx;
+    final String saveQuality = (ep != null && ep.variants.isNotEmpty)
+        ? ep.variants[saveVarIdx.clamp(0, ep.variants.length - 1).toInt()].qualityLabel
+        : (currentVariant?.qualityLabel ?? '');
     final title = toStrSafe(item['title']);
     final sub = (ep != null && ep.isEpisode) ? '$title • S${ep.season} E${ep.episode}' : title;
     final bd = toStrSafe(item['backdrop']).isNotEmpty ? toStrSafe(item['backdrop']) : toStrSafe(item['poster']);
@@ -1238,8 +1574,8 @@ class CinePlayerController extends ChangeNotifier {
       epIdx: _epIdx,
       season: ep?.season ?? 0,
       episode: ep?.episode ?? 0,
-      varIdx: overrideVarIdx ?? _varIdx,
-      quality: currentVariant?.qualityLabel ?? '',
+      varIdx: saveVarIdx,
+      quality: saveQuality,
       serverSeasonIdx: serverSeasonIndex,
     ));
     if (ep != null && ep.isEpisode) {
@@ -1273,6 +1609,9 @@ class CinePlayerController extends ChangeNotifier {
     if (dir != null) dir.delete(recursive: true).catchError((_) => dir);
     if (Platform.isWindows && DesktopWindowBridge.isFullscreen) {
       unawaited(DesktopWindowBridge.setFullscreen(false));
+    }
+    if (usesSystemHardwareControls) {
+      unawaited(_probeChannel.invokeMethod<void>('resetScreenBrightness').catchError((_) {}));
     }
     if ((Platform.isAndroid || Platform.isIOS) && !DeviceEnv.isTv) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
