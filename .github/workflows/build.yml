@@ -38,10 +38,25 @@ jobs:
           import os, re, glob, json
           from urllib.parse import urlparse, unquote
 
-          # 1. Patch AndroidManifest.xml (App Name, INTERNET, cleartext, largeHeap, Android TV Leanback)
+          # 1. Patch AndroidManifest.xml (Play Protect safe: NO REQUEST_INSTALL_PACKAGES, HTTPS-only + localhost config, TV Leanback, Update JobService)
+          os.makedirs("android/app/src/main/res/xml", exist_ok=True)
+          with open("android/app/src/main/res/xml/network_security_config.xml", "w", encoding="utf-8") as f:
+              f.write(
+                  '<?xml version="1.0" encoding="utf-8"?>\n'
+                  '<network-security-config>\n'
+                  '    <base-config cleartextTrafficPermitted="false" />\n'
+                  '    <domain-config cleartextTrafficPermitted="true">\n'
+                  '        <domain includeSubdomains="false">127.0.0.1</domain>\n'
+                  '        <domain includeSubdomains="false">localhost</domain>\n'
+                  '    </domain-config>\n'
+                  '</network-security-config>\n'
+              )
+
           manifest_path = "android/app/src/main/AndroidManifest.xml"
           with open(manifest_path, "r", encoding="utf-8") as f:
               mf = f.read()
+          if 'xmlns:tools=' not in mf:
+              mf = mf.replace('<manifest ', '<manifest xmlns:tools="http://schemas.android.com/tools" ', 1)
           mf = re.sub(r'android:label="[^"]*"', 'android:label="CineVault"', mf)
           tv_features = []
           if "android.permission.INTERNET" not in mf:
@@ -50,20 +65,22 @@ jobs:
               tv_features.append('<uses-feature android:name="android.software.leanback" android:required="false"/>')
           if "android.hardware.touchscreen" not in mf:
               tv_features.append('<uses-feature android:name="android.hardware.touchscreen" android:required="false"/>')
-          # Background downloads: foreground service + notification permission
+          # Background downloads + Update notifications (explicitly block REQUEST_INSTALL_PACKAGES to prevent Play Protect false flags)
           for perm in (
               "android.permission.FOREGROUND_SERVICE",
               "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
               "android.permission.POST_NOTIFICATIONS",
               "android.permission.WAKE_LOCK",
-              "android.permission.REQUEST_INSTALL_PACKAGES",
           ):
               if perm not in mf:
                   tv_features.append(f'<uses-permission android:name="{perm}"/>')
+          tv_features.append('<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" tools:node="remove"/>')
           if tv_features:
               mf = mf.replace("<application", "\n    ".join(tv_features) + "\n    <application", 1)
-          if "usesCleartextTraffic" not in mf:
-              mf = mf.replace("<application", '<application\n        android:usesCleartextTraffic="true"', 1)
+          if "networkSecurityConfig" not in mf:
+              mf = mf.replace("<application", '<application\n        android:networkSecurityConfig="@xml/network_security_config"', 1)
+          if "allowBackup" not in mf:
+              mf = mf.replace("<application", '<application\n        android:allowBackup="false"', 1)
           if "largeHeap" not in mf:
               mf = mf.replace("<application", '<application\n        android:largeHeap="true"', 1)
           if "android:banner=" not in mf:
@@ -74,14 +91,21 @@ jobs:
                   '<category android:name="android.intent.category.LAUNCHER"/>\n                <category android:name="android.intent.category.LEANBACK_LAUNCHER"/>',
                   1,
               )
+          services_xml = ""
           if "flutter_foreground_task.service.ForegroundService" not in mf:
-              mf = mf.replace(
-                  "</application>",
+              services_xml += (
                   '    <service\n            android:name="com.pravera.flutter_foreground_task.service.ForegroundService"\n'
                   '            android:foregroundServiceType="dataSync"\n'
-                  '            android:exported="false" />\n    </application>',
-                  1,
+                  '            android:exported="false" />\n'
               )
+          if ".CineUpdateCheckJob" not in mf:
+              services_xml += (
+                  '    <service\n            android:name=".CineUpdateCheckJob"\n'
+                  '            android:permission="android.permission.BIND_JOB_SERVICE"\n'
+                  '            android:exported="false" />\n'
+              )
+          if services_xml:
+              mf = mf.replace("</application>", services_xml + "    </application>", 1)
           with open(manifest_path, "w", encoding="utf-8") as f:
               f.write(mf)
 
