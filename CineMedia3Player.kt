@@ -1,35 +1,22 @@
 // CineVault v11.0.0 — Android Phone + TV Native Media3 HDR/DV + Built-in OkHttp Multi-DoH + TLS SNI-Split + 350MB Preload + 144Hz
 package com.example.cinevault
 
-import android.Manifest
 import android.app.Activity
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
+import android.app.ActivityManager
 import android.app.UiModeManager
-import android.app.job.JobInfo
-import android.app.job.JobParameters
-import android.app.job.JobScheduler
-import android.app.job.JobService
-import android.content.ComponentName
 import android.content.Context
-import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
-import android.media.AudioManager
 import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.provider.Settings
 import android.util.TypedValue
 import android.view.View
 import android.view.ViewGroup
-import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.annotation.OptIn
 import androidx.media3.common.C
@@ -755,151 +742,6 @@ private object CineMedia3Cache {
     }
 }
 
-
-// ================= APP UPDATE SYSTEM NOTIFICATION + BACKGROUND CHECKER =================
-
-private object CineUpdateNotifier {
-    private const val CHANNEL_ID = "cinevault_app_updates"
-    private const val CHANNEL_NAME = "App Updates"
-    private const val NOTIF_ID = 7742
-    const val PREFS_NAME = "cinevault_update_prefs"
-    const val KEY_LAST_VER = "last_notified_ver"
-
-    fun isNewerVersion(latest: String, current: String): Boolean {
-        fun parse(v: String): List<Int> =
-            v.substringBefore("+").split(".").map { part ->
-                part.replace(Regex("[^0-9]"), "").toIntOrNull() ?: 0
-            }
-        val a = parse(latest)
-        val b = parse(current)
-        val n = maxOf(a.size, b.size)
-        for (i in 0 until n) {
-            val x = if (i < a.size) a[i] else 0
-            val y = if (i < b.size) b[i] else 0
-            if (x != y) return x > y
-        }
-        return false
-    }
-
-    private fun ensureChannel(context: Context) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-            if (nm.getNotificationChannel(CHANNEL_ID) == null) {
-                val ch = NotificationChannel(
-                    CHANNEL_ID,
-                    CHANNEL_NAME,
-                    NotificationManager.IMPORTANCE_HIGH
-                ).apply {
-                    description = "Notifies when a new CineVault update is ready"
-                }
-                nm.createNotificationChannel(ch)
-            }
-        }
-    }
-
-    @Suppress("DEPRECATION")
-    fun show(context: Context, version: String, notes: String, apkUrl: String) {
-        try {
-            if (Build.VERSION.SDK_INT >= 33 &&
-                context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-            ) {
-                return
-            }
-            ensureChannel(context)
-            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
-            val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName)?.apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            }
-            val pFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            } else {
-                PendingIntent.FLAG_UPDATE_CURRENT
-            }
-            val pi = launchIntent?.let { PendingIntent.getActivity(context, 7742, it, pFlags) }
-
-            val bodyText = if (notes.isNotBlank()) notes else "Tap to open CineVault and update to v$version"
-            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                Notification.Builder(context, CHANNEL_ID)
-            } else {
-                Notification.Builder(context)
-            }
-            builder
-                .setSmallIcon(android.R.drawable.stat_sys_download_done)
-                .setContentTitle("CineVault v$version Update Available")
-                .setContentText(bodyText)
-                .setStyle(Notification.BigTextStyle().bigText(bodyText))
-                .setAutoCancel(true)
-            pi?.let { builder.setContentIntent(it) }
-            nm.notify(NOTIF_ID, builder.build())
-
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putString(KEY_LAST_VER, version)
-                .apply()
-        } catch (_: Throwable) {}
-    }
-
-    fun schedulePeriodicCheck(context: Context) {
-        try {
-            val js = context.getSystemService(Context.JOB_SCHEDULER_SERVICE) as? JobScheduler ?: return
-            val jobId = 7741
-            val existing = js.allPendingJobs.any { it.id == jobId }
-            if (existing) return
-            val info = JobInfo.Builder(jobId, ComponentName(context, CineUpdateCheckJob::class.java))
-                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                .setPeriodic(6L * 60L * 60L * 1000L)
-                .build()
-            js.schedule(info)
-        } catch (_: Throwable) {}
-    }
-}
-
-class CineUpdateCheckJob : JobService() {
-    override fun onStartJob(params: JobParameters?): Boolean {
-        CineSniPool.executor.execute {
-            try {
-                val req = Request.Builder()
-                    .url("https://cinevault-v10.bentenallseries.workers.dev/catalog")
-                    .header("Cache-Control", "no-cache")
-                    .build()
-                CineHttpEngine.dohClient.newCall(req).execute().use { res ->
-                    if (res.isSuccessful) {
-                        val body = res.body?.string().orEmpty()
-                        if (body.isNotEmpty()) {
-                            val root = JSONObject(body)
-                            val settings = root.optJSONObject("settings")
-                            val latest = settings?.optString("latest_version", "")?.trim().orEmpty()
-                            val apkUrl = settings?.optString("apk_url", "")?.trim().orEmpty()
-                            val notes = settings?.optString("update_notes", "New update ready to download")?.trim().orEmpty()
-                            val installedVer = try {
-                                @Suppress("DEPRECATION")
-                                packageManager.getPackageInfo(packageName, 0).versionName ?: "0.0.0"
-                            } catch (_: Throwable) {
-                                "0.0.0"
-                            }
-                            val prefs = getSharedPreferences(CineUpdateNotifier.PREFS_NAME, Context.MODE_PRIVATE)
-                            val lastNotified = prefs.getString(CineUpdateNotifier.KEY_LAST_VER, "") ?: ""
-                            if (latest.isNotEmpty() &&
-                                apkUrl.isNotEmpty() &&
-                                latest != lastNotified &&
-                                CineUpdateNotifier.isNewerVersion(latest, installedVer)
-                            ) {
-                                CineUpdateNotifier.show(applicationContext, latest, notes, apkUrl)
-                            }
-                        }
-                    }
-                }
-            } catch (_: Throwable) {
-            } finally {
-                jobFinished(params, false)
-            }
-        }
-        return true
-    }
-
-    override fun onStopJob(params: JobParameters?): Boolean = false
-}
-
 object CineMedia3Plugin {
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -951,106 +793,6 @@ object CineMedia3Plugin {
                     CineMedia3Cache.clearAll(activity)
                     result.success(true)
                 }
-                "getMediaVolume" -> {
-                    try {
-                        val am = activity.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-                        if (am != null) {
-                            val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-                            val curVol = am.getStreamVolume(AudioManager.STREAM_MUSIC).coerceIn(0, maxVol)
-                            result.success(curVol.toDouble() / maxVol.toDouble())
-                        } else {
-                            result.success(1.0)
-                        }
-                    } catch (_: Throwable) {
-                        result.success(1.0)
-                    }
-                }
-                "setMediaVolume" -> {
-                    try {
-                        val target = (call.argument<Number>("value")?.toDouble() ?: 0.5).coerceIn(0.0, 1.0)
-                        val am = activity.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-                        if (am != null) {
-                            val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-                            val idx = Math.round(target * maxVol).toInt().coerceIn(0, maxVol)
-                            am.setStreamVolume(AudioManager.STREAM_MUSIC, idx, 0)
-                            result.success(idx.toDouble() / maxVol.toDouble())
-                        } else {
-                            result.success(target)
-                        }
-                    } catch (_: Throwable) {
-                        result.success(null)
-                    }
-                }
-                "getScreenBrightness" -> {
-                    try {
-                        val lp = activity.window.attributes
-                        val winBr = lp.screenBrightness
-                        if (winBr >= 0f) {
-                            result.success(winBr.toDouble().coerceIn(0.01, 1.0))
-                        } else {
-                            val sysRaw = Settings.System.getInt(
-                                activity.contentResolver,
-                                Settings.System.SCREEN_BRIGHTNESS,
-                                128
-                            )
-                            val denom = if (sysRaw > 255) 4095.0 else 255.0
-                            result.success((sysRaw.toDouble() / denom).coerceIn(0.05, 1.0))
-                        }
-                    } catch (_: Throwable) {
-                        result.success(0.6)
-                    }
-                }
-                "setScreenBrightness" -> {
-                    val v = (call.argument<Number>("value")?.toFloat() ?: 0.6f).coerceIn(0.01f, 1.0f)
-                    mainHandler.post {
-                        try {
-                            val lp = activity.window.attributes
-                            lp.screenBrightness = v
-                            activity.window.attributes = lp
-                        } catch (_: Throwable) {}
-                    }
-                    result.success(v.toDouble())
-                }
-                "resetScreenBrightness" -> {
-                    mainHandler.post {
-                        try {
-                            val lp = activity.window.attributes
-                            lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
-                            activity.window.attributes = lp
-                        } catch (_: Throwable) {}
-                    }
-                    result.success(true)
-                }
-                "requestNotificationPermission" -> {
-                    if (Build.VERSION.SDK_INT >= 33) {
-                        try {
-                            if (activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                                activity.requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 9055)
-                            }
-                        } catch (_: Throwable) {}
-                    }
-                    result.success(true)
-                }
-                "showUpdateNotification" -> {
-                    val version = call.argument<String>("version") ?: ""
-                    val notes = call.argument<String>("notes") ?: ""
-                    val apkUrl = call.argument<String>("apkUrl") ?: ""
-                    if (Build.VERSION.SDK_INT >= 33) {
-                        try {
-                            if (activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                                activity.requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 9055)
-                            }
-                        } catch (_: Throwable) {}
-                    }
-                    if (version.isNotEmpty()) {
-                        CineUpdateNotifier.show(activity.applicationContext, version, notes, apkUrl)
-                    }
-                    result.success(true)
-                }
-                "scheduleUpdateCheck" -> {
-                    CineUpdateNotifier.schedulePeriodicCheck(activity.applicationContext)
-                    result.success(true)
-                }
                 else -> result.notImplemented()
             }
         }
@@ -1094,6 +836,19 @@ private class CineMedia3PlatformView(
     private val channel: MethodChannel = MethodChannel(messenger, "cinevault/media3_view_$viewId")
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    private fun isWeakTvDevice(ctx: Context): Boolean {
+        return try {
+            val uiModeMgr = ctx.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+            val isTvMode = uiModeMgr?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+            val hasLeanback = ctx.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+            val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val lowRam = am?.isLowRamDevice == true
+            (isTvMode || hasLeanback) || lowRam
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private var loudnessEnhancer: LoudnessEnhancer? = null
     private var currentVolumePercent: Int = 100
     private var detectedHdrTag: String = ""
@@ -1110,11 +865,8 @@ private class CineMedia3PlatformView(
     private var activeSubSize: Float = 26f
     private var activeSubColor: Int = Color.WHITE
     private var activeSniSplit: Boolean = false
+    private var activeSubtitleUrl: String = ""
     private var triedSniAutoRetry: Boolean = false
-    private var activeOpenGen: Int = 0
-    private var pendingResumeMs: Long = 0L
-    private var pendingResumeRetries: Int = 0
-    private var lastResumeSeekAttemptMs: Long = 0L
 
     // Deduplication state so we never spam Flutter over MethodChannel when unchanged
     private var lastSentPosSec: Long = -1L
@@ -1128,7 +880,6 @@ private class CineMedia3PlatformView(
     private val tickRunnable = object : Runnable {
         override fun run() {
             if (disposed) return
-            enforcePendingResumeIfNeeded()
             emitState(force = false)
             mainHandler.postDelayed(this, 500L)
         }
@@ -1147,21 +898,28 @@ private class CineMedia3PlatformView(
             .setEnableDecoderFallback(true)
 
         val maxHeap = Runtime.getRuntime().maxMemory()
-        val targetBufferBytes = (maxHeap / 3L)
-            .coerceIn(48L * 1024L * 1024L, 112L * 1024L * 1024L)
-            .toInt()
+        val weakTv = isWeakTvDevice(context)
+        // Weak/low-RAM TV boxes get laggy a few minutes into playback if ExoPlayer is left holding
+        // up to 5 minutes (112MB) of buffered video in RAM: that RAM pressure builds steadily and
+        // starts stealing frame time from the UI thread. Capped buffer here keeps memory flat for
+        // the whole runtime; the network layer (mirrors/relays/preload) already handles slow links.
+        val targetBufferBytes = if (weakTv) {
+            (maxHeap / 5L).coerceIn(24L * 1024L * 1024L, 56L * 1024L * 1024L).toInt()
+        } else {
+            (maxHeap / 3L).coerceIn(48L * 1024L * 1024L, 112L * 1024L * 1024L).toInt()
+        }
 
         val loadControl = DefaultLoadControl.Builder()
             .setAllocator(DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE))
             .setBufferDurationsMs(
-                120_000, // minBufferMs (2 mins minimum forward lookahead)
-                300_000, // maxBufferMs (5 mins max forward lookahead on fast internet!)
+                if (weakTv) 30_000 else 120_000,   // minBufferMs
+                if (weakTv) 60_000 else 300_000,   // maxBufferMs
                 500,     // bufferForPlaybackMs (0.5s ultra-fast start!)
                 1_500    // bufferForPlaybackAfterRebufferMs (1.5s fast recovery)
             )
             .setTargetBufferBytes(targetBufferBytes)
             .setPrioritizeTimeOverSizeThresholds(false)
-            .setBackBuffer(45_000, true)
+            .setBackBuffer(if (weakTv) 15_000 else 45_000, true)
             .build()
 
         // Keep 120Hz / 144Hz display refresh rate locked during playback!
@@ -1198,7 +956,6 @@ private class CineMedia3PlatformView(
                 if (disposed) return
                 if (playbackState == Player.STATE_READY) {
                     applyVolume(currentVolumePercent)
-                    enforcePendingResumeIfNeeded()
                 }
                 emitState(force = true)
                 if (playbackState == Player.STATE_ENDED) {
@@ -1245,7 +1002,7 @@ private class CineMedia3PlatformView(
                         subColor = activeSubColor,
                         sniSplit = true,
                         resetRetryFlag = false,
-                        openGen = activeOpenGen
+                        subtitleUrl = activeSubtitleUrl
                     )
                     return
                 }
@@ -1287,9 +1044,9 @@ private class CineMedia3PlatformView(
                 val subSize = (call.argument<Number>("subSize")?.toFloat() ?: 26f)
                 val subColor = (call.argument<Number>("subColor")?.toInt() ?: Color.WHITE)
                 val sniSplit = call.argument<Boolean>("sniSplit") ?: false
-                val openGen = call.argument<Number>("openGen")?.toInt() ?: (activeOpenGen + 1)
+                val subtitleUrl = call.argument<String>("subtitleUrl") ?: ""
 
-                openMedia(url, cacheKey, headers, startMs, rate, vol, fit, subSize, subColor, sniSplit, true, openGen)
+                openMedia(url, cacheKey, headers, startMs, rate, vol, fit, subSize, subColor, sniSplit, true, subtitleUrl)
                 result.success(true)
             }
             "playOrPause" -> {
@@ -1313,16 +1070,12 @@ private class CineMedia3PlatformView(
                 result.success(null)
             }
             "stop" -> {
-                pendingResumeMs = 0L
-                pendingResumeRetries = 0
                 exoPlayer.stop()
                 exoPlayer.clearMediaItems()
                 result.success(null)
             }
             "seek" -> {
                 val posMs = (call.argument<Number>("posMs")?.toLong() ?: 0L).coerceAtLeast(0L)
-                pendingResumeMs = 0L
-                pendingResumeRetries = 0
                 exoPlayer.seekTo(posMs)
                 emitState(force = true)
                 result.success(null)
@@ -1347,12 +1100,9 @@ private class CineMedia3PlatformView(
             "setSubStyle" -> {
                 val size = (call.argument<Number>("size")?.toFloat() ?: 26f)
                 val color = (call.argument<Number>("color")?.toInt() ?: Color.WHITE)
-                val bgColor = (call.argument<Number>("bgColor")?.toInt() ?: Color.argb(136, 0, 0, 0))
-                val edgeType = (call.argument<Number>("edgeType")?.toInt() ?: CaptionStyleCompat.EDGE_TYPE_OUTLINE)
-                val bottomFraction = (call.argument<Number>("bottomFraction")?.toFloat() ?: 0.06f).coerceIn(0.02f, 0.28f)
                 activeSubSize = size
                 activeSubColor = color
-                applySubStyle(size, color, bgColor, edgeType, bottomFraction)
+                applySubStyle(size, color)
                 result.success(null)
             }
             "setAudioTrack" -> {
@@ -1381,13 +1131,12 @@ private class CineMedia3PlatformView(
         subColor: Int,
         sniSplit: Boolean,
         resetRetryFlag: Boolean,
-        openGen: Int = activeOpenGen + 1
+        subtitleUrl: String = ""
     ) {
         if (url.isEmpty()) return
         // Cancel background preloader immediately so active playback gets 100% bandwidth
         CineMedia3Cache.cancelPreload()
 
-        activeOpenGen = openGen
         activeUrl = url
         activeCacheKey = cacheKey
         activeHeaders = headers
@@ -1397,9 +1146,7 @@ private class CineMedia3PlatformView(
         activeSubSize = subSize
         activeSubColor = subColor
         activeSniSplit = sniSplit
-        pendingResumeMs = if (startMs > 2000L) startMs else 0L
-        pendingResumeRetries = 0
-        lastResumeSeekAttemptMs = 0L
+        activeSubtitleUrl = subtitleUrl
         if (resetRetryFlag) triedSniAutoRetry = false
 
         detectedHdrTag = ""
@@ -1411,20 +1158,45 @@ private class CineMedia3PlatformView(
 
         val isLocal = url.startsWith("/") || url.startsWith("file://")
         val uri = if (url.startsWith("/")) Uri.fromFile(File(url)) else Uri.parse(url)
+        // HLS (anime CDNs and similar) streams its own small segment requests already, so routing
+        // them through the generic single-key byte cache below can cause playback errors; stream
+        // those directly via the plain OkHttp-backed factory instead and keep SimpleCache for MP4/MKV.
+        val cleanUrl = url.substringBefore('?').lowercase(Locale.US)
+        val isHls = cleanUrl.endsWith(".m3u8") || url.lowercase(Locale.US).contains(".m3u8")
 
         val mediaSource = if (isLocal) {
             val localFactory = DefaultDataSource.Factory(context)
             DefaultMediaSourceFactory(localFactory).createMediaSource(MediaItem.fromUri(uri))
         } else {
             val httpFactory = CineMedia3Cache.buildHttpFactory(headers, sniSplit)
-            val cacheFactory = CineMedia3Cache.buildCacheDataSourceFactory(context, httpFactory)
-            val finalFactory = cacheFactory ?: DefaultDataSource.Factory(context, httpFactory)
+            val finalFactory = if (isHls) {
+                httpFactory
+            } else {
+                CineMedia3Cache.buildCacheDataSourceFactory(context, httpFactory)
+                    ?: DefaultDataSource.Factory(context, httpFactory)
+            }
             val key = if (cacheKey.isNotEmpty()) cacheKey else url
-            val mediaItem = MediaItem.Builder()
-                .setUri(uri)
-                .setCustomCacheKey(key)
-                .build()
-            DefaultMediaSourceFactory(finalFactory).createMediaSource(mediaItem)
+            val itemBuilder = MediaItem.Builder().setUri(uri)
+            if (isHls) {
+                itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+            } else {
+                itemBuilder.setCustomCacheKey(key)
+            }
+            if (subtitleUrl.isNotEmpty()) {
+                val cleanSub = subtitleUrl.substringBefore('?').lowercase(Locale.US)
+                val subMime = when {
+                    cleanSub.endsWith(".srt") -> MimeTypes.APPLICATION_SUBRIP
+                    cleanSub.endsWith(".ass") || cleanSub.endsWith(".ssa") -> MimeTypes.TEXT_SSA
+                    else -> MimeTypes.TEXT_VTT
+                }
+                val subConfig = MediaItem.SubtitleConfiguration.Builder(Uri.parse(subtitleUrl))
+                    .setMimeType(subMime)
+                    .setLanguage("en")
+                    .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                    .build()
+                itemBuilder.setSubtitleConfigurations(listOf(subConfig))
+            }
+            DefaultMediaSourceFactory(finalFactory).createMediaSource(itemBuilder.build())
         }
 
         trackSelector.setParameters(
@@ -1443,33 +1215,6 @@ private class CineMedia3PlatformView(
         emitState(force = true)
     }
 
-    private fun enforcePendingResumeIfNeeded() {
-        val wanted = pendingResumeMs
-        if (disposed || wanted <= 2000L) return
-        val dur = exoPlayer.duration
-        if (dur == C.TIME_UNSET || dur <= 0L) return
-        val target = wanted.coerceAtMost((dur - 2000L).coerceAtLeast(0L))
-        if (target <= 2000L) {
-            pendingResumeMs = 0L
-            return
-        }
-        val cur = exoPlayer.currentPosition.coerceAtLeast(0L)
-        if (kotlin.math.abs(cur - target) <= 15_000L) {
-            pendingResumeMs = 0L
-            return
-        }
-        if (pendingResumeRetries >= 5) {
-            pendingResumeMs = 0L
-            return
-        }
-        val now = System.currentTimeMillis()
-        if (now - lastResumeSeekAttemptMs >= 650L) {
-            pendingResumeRetries++
-            lastResumeSeekAttemptMs = now
-            exoPlayer.seekTo(target)
-        }
-    }
-
     private fun applyFit(fit: String) {
         playerView.resizeMode = when (fit) {
             "cover" -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
@@ -1478,26 +1223,20 @@ private class CineMedia3PlatformView(
         }
     }
 
-    private fun applySubStyle(
-        sizeSp: Float,
-        fgColor: Int,
-        bgColor: Int = Color.argb(136, 0, 0, 0),
-        edgeType: Int = CaptionStyleCompat.EDGE_TYPE_OUTLINE,
-        bottomFraction: Float = 0.06f
-    ) {
+    private fun applySubStyle(sizeSp: Float, fgColor: Int) {
         playerView.subtitleView?.let { sv ->
             sv.setFixedTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp)
             sv.setStyle(
                 CaptionStyleCompat(
                     fgColor,
-                    bgColor,
+                    Color.argb(136, 0, 0, 0),
                     Color.TRANSPARENT,
-                    edgeType,
+                    CaptionStyleCompat.EDGE_TYPE_OUTLINE,
                     Color.BLACK,
                     null
                 )
             )
-            sv.setBottomPaddingFraction(bottomFraction)
+            sv.setBottomPaddingFraction(0.06f)
         }
     }
 
@@ -1713,7 +1452,6 @@ private class CineMedia3PlatformView(
         channel.invokeMethod(
             "onState",
             mapOf(
-                "openGen" to activeOpenGen,
                 "posMs" to posMs,
                 "bufferedMs" to bufMs,
                 "durMs" to durMs,
