@@ -618,6 +618,7 @@ class CinePlayerController extends ChangeNotifier {
     required int startMs,
     required bool sniSplit,
     required int openGen,
+    List<Map<String, String>> externalSubtitles = const [],
   }) async {
     await _nativeChannel?.invokeMethod<void>('open', {
       'url': url,
@@ -631,11 +632,13 @@ class CinePlayerController extends ChangeNotifier {
       'subColor': _subStyle.textColorHex,
       'sniSplit': sniSplit,
       'openGen': openGen,
+      'subtitles': externalSubtitles,
     });
     applySubtitleStyle(_subStyle, persist: false);
   }
 
   void _maybePreloadNextEpisode(int posMs, int bufMs, bool isPlaying, bool isBuffering) {
+    if (item['is_direct_anime'] == true) return;
     if (DeviceEnv.isTv || isBuffering || !isPlaying || (bufMs - posMs) < 25000) return;
     if (offlineFilePath != null || _epIdx + 1 >= _episodes.length || _nextEpDiskPreloadedIdx == _epIdx + 1) {
       return;
@@ -1033,12 +1036,37 @@ class CinePlayerController extends ChangeNotifier {
     if (_disposed || myGen != _openGen) return;
 
     final variant = ep.variants[chosenVar];
-    final target = await ResolvePreloadCache.instance.warmOrPickTarget(
-      variant.directUrl,
-      _activeToken,
-      relays,
-      forceFresh: forceFreshRoute,
-    );
+    final bool isDirectAnime = variant.raw['is_direct_anime'] == true;
+    final List<Map<String, String>> externalSubs = <Map<String, String>>[];
+    if (variant.raw['external_subtitles'] is List) {
+      for (final s in (variant.raw['external_subtitles'] as List)) {
+        if (s is Map && (s['url'] ?? '').toString().isNotEmpty) {
+          externalSubs.add(<String, String>{
+            'lang': (s['lang'] ?? 'English').toString(),
+            'url': s['url'].toString(),
+          });
+        }
+      }
+    }
+    StreamTarget target;
+    if (isDirectAnime) {
+      final directHeaders = <String, String>{'User-Agent': HybridEngine.userAgent};
+      if (variant.raw['direct_headers'] is Map) {
+        (variant.raw['direct_headers'] as Map).forEach((k, v) {
+          if (k != null && v != null && v.toString().isNotEmpty) {
+            directHeaders[k.toString()] = v.toString();
+          }
+        });
+      }
+      target = StreamTarget(variant.directUrl, directHeaders, 'ANIME DIRECT');
+    } else {
+      target = await ResolvePreloadCache.instance.warmOrPickTarget(
+        variant.directUrl,
+        _activeToken,
+        relays,
+        forceFresh: forceFreshRoute,
+      );
+    }
     if (_disposed || myGen != _openGen) return;
 
     if (target.url.isEmpty) {
@@ -1077,6 +1105,7 @@ class CinePlayerController extends ChangeNotifier {
           startMs: requestedStartMs,
           sniSplit: target.sniSplit,
           openGen: myGen,
+          externalSubtitles: externalSubs,
         );
         if (_disposed || myGen != _openGen) return;
         _openingMedia = false;
@@ -1096,6 +1125,12 @@ class CinePlayerController extends ChangeNotifier {
     }
     await p.open(Media(target.url, httpHeaders: target.headers));
     if (_disposed || myGen != _openGen) return;
+    if (externalSubs.isNotEmpty) {
+      final firstSub = externalSubs.first;
+      unawaited(p.setSubtitleTrack(
+        SubtitleTrack.uri(firstSub['url']!, title: firstSub['lang'] ?? 'English'),
+      ).catchError((_) {}));
+    }
     _openingMedia = false;
     final postDur = p.state.duration;
     if (postDur.inSeconds > 0) {
@@ -1490,7 +1525,7 @@ class CinePlayerController extends ChangeNotifier {
   }
 
   Future<void> _triggerSilentFailover() async {
-    if (_isFailingOver || offlineFilePath != null || _disposed) return;
+    if (item['is_direct_anime'] == true || _isFailingOver || offlineFilePath != null || _disposed) return;
     _isFailingOver = true;
     _stallWatchdogTimer?.cancel();
     if (_activeMirrorKey.isNotEmpty) _failedMirrorKeys.add(_activeMirrorKey);
