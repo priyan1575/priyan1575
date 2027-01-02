@@ -53,20 +53,22 @@ class _AnimeScreenState extends State<AnimeScreen> {
         setState(() {
           _items = [];
           _loading = false;
-          _error = 'Admin Panel-la Phisher repo sync panni oru Anime site Install pannu!';
+          _error = 'No anime available right now. Please check back soon.';
         });
         return;
       }
-      if (_selectedProvider != 'all' &&
+      if (_providers.length == 1) {
+        _selectedProvider = _providers.first.id;
+      } else if (_selectedProvider != 'all' &&
           !_providers.any((p) => p.id == _selectedProvider)) {
         _selectedProvider = 'all';
       }
       await _loadCatalog();
-    } catch (e) {
+    } catch (_) {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = e.toString().replaceFirst('Exception: ', '');
+        _error = 'Unable to load anime catalog. Check your internet and try again.';
       });
     }
   }
@@ -85,74 +87,12 @@ class _AnimeScreenState extends State<AnimeScreen> {
         _items = list;
         _loading = false;
       });
-    } catch (e) {
+    } catch (_) {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = e.toString().replaceFirst('Exception: ', '');
+        _error = 'Could not load anime right now. Tap Retry to try again.';
       });
-    }
-  }
-
-  Future<void> _openWorkerConfigDialog() async {
-    final current = await AnimeService.instance.getBaseUrl();
-    if (!mounted) return;
-    final ctrl = TextEditingController(text: current);
-    final saved = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF12141E),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(18),
-          side: BorderSide(color: const Color(0xFFD4AF37).withAlpha(110)),
-        ),
-        title: const Text(
-          'Anime Repo Worker URL',
-          style: TextStyle(color: Color(0xFFF5D77F), fontWeight: FontWeight.w800),
-        ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'Un anime-repo-engine Cloudflare Worker URL paste pannu (Video direct play aagum, proxy illa):',
-              style: TextStyle(fontSize: 12.5, color: Colors.white70),
-            ),
-            const SizedBox(height: 12),
-            TvTextField(
-              controller: ctrl,
-              decoration: InputDecoration(
-                hintText: 'https://anime-repo-engine.yourname.workers.dev',
-                hintStyle: const TextStyle(color: Colors.white38, fontSize: 12.5),
-                filled: true,
-                fillColor: const Color(0xFF0A0C12),
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(12),
-                  borderSide: BorderSide(color: Colors.white.withAlpha(35)),
-                ),
-              ),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel', style: TextStyle(color: Colors.white60)),
-          ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: const Color(0xFFD4AF37),
-              foregroundColor: Colors.black,
-            ),
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Save & Reload', style: TextStyle(fontWeight: FontWeight.w800)),
-          ),
-        ],
-      ),
-    );
-    if (saved == true) {
-      await AnimeService.instance.setBaseUrl(ctrl.text);
-      await _bootstrap();
     }
   }
 
@@ -210,12 +150,10 @@ class _AnimeScreenState extends State<AnimeScreen> {
                     ),
                   ),
                   const SizedBox(width: 10),
-                  Expanded(
+                  const Expanded(
                     child: Text(
-                      _providers.isEmpty
-                          ? 'CloudStream Repo Extensions'
-                          : '${_providers.length} Installed Extension${_providers.length == 1 ? '' : 's'}',
-                      style: const TextStyle(
+                      'Sub & Dub Streaming',
+                      style: TextStyle(
                         fontSize: 15,
                         fontWeight: FontWeight.w700,
                         color: Colors.white,
@@ -229,17 +167,6 @@ class _AnimeScreenState extends State<AnimeScreen> {
                       borderRadius: 12,
                       padding: EdgeInsets.all(9),
                       child: Icon(Icons.refresh_rounded, size: 19, color: Colors.white),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  LiquidTap(
-                    onTap: _openWorkerConfigDialog,
-                    child: FastLiquidGlass(
-                      borderRadius: 12,
-                      borderColor: const Color(0xFFD4AF37).withAlpha(110),
-                      padding: const EdgeInsets.all(9),
-                      child: const Icon(Icons.settings_ethernet_rounded,
-                          size: 19, color: Color(0xFFF5D77F)),
                     ),
                   ),
                 ],
@@ -315,21 +242,21 @@ class _AnimeScreenState extends State<AnimeScreen> {
               ),
             ),
 
-            // Installed Provider Pills
-            if (_providers.isNotEmpty)
+            // Channel Pills
+            if (_providers.length > 1)
               SizedBox(
                 height: 44,
                 child: ListView(
                   scrollDirection: Axis.horizontal,
                   padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
                   children: [
-                    _buildProviderPill('all', 'All Sites'),
+                    _buildProviderPill('all', 'All'),
                     ..._providers.map((p) => _buildProviderPill(p.id, p.name)),
                   ],
                 ),
               ),
 
-            // Content Area
+            // Catalog Grid
             Expanded(
               child: _loading
                   ? const Center(
@@ -346,7 +273,7 @@ class _AnimeScreenState extends State<AnimeScreen> {
                               child: Column(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
-                                  const Icon(Icons.extension_rounded,
+                                  const Icon(Icons.auto_awesome_rounded,
                                       size: 40, color: Color(0xFFF5D77F)),
                                   const SizedBox(height: 12),
                                   Text(
@@ -355,24 +282,14 @@ class _AnimeScreenState extends State<AnimeScreen> {
                                     style: const TextStyle(color: Colors.white, fontSize: 13.5),
                                   ),
                                   const SizedBox(height: 16),
-                                  Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      ElevatedButton(
-                                        style: ElevatedButton.styleFrom(
-                                          backgroundColor: const Color(0xFFD4AF37),
-                                          foregroundColor: Colors.black,
-                                        ),
-                                        onPressed: _openWorkerConfigDialog,
-                                        child: const Text('Set Worker URL',
-                                            style: TextStyle(fontWeight: FontWeight.w800)),
-                                      ),
-                                      const SizedBox(width: 10),
-                                      OutlinedButton(
-                                        onPressed: _bootstrap,
-                                        child: const Text('Retry'),
-                                      ),
-                                    ],
+                                  ElevatedButton(
+                                    style: ElevatedButton.styleFrom(
+                                      backgroundColor: const Color(0xFFD4AF37),
+                                      foregroundColor: Colors.black,
+                                    ),
+                                    onPressed: _bootstrap,
+                                    child: const Text('Retry',
+                                        style: TextStyle(fontWeight: FontWeight.w800)),
                                   ),
                                 ],
                               ),
@@ -414,28 +331,29 @@ class _AnimeScreenState extends State<AnimeScreen> {
                                               fit: StackFit.expand,
                                               children: [
                                                 CineImage(url: a.poster, fit: BoxFit.cover),
-                                                Positioned(
-                                                  top: 6,
-                                                  left: 6,
-                                                  child: Container(
-                                                    padding: const EdgeInsets.symmetric(
-                                                        horizontal: 6, vertical: 2),
-                                                    decoration: BoxDecoration(
-                                                      color: Colors.black.withAlpha(185),
-                                                      borderRadius: BorderRadius.circular(6),
-                                                      border: Border.all(
-                                                          color: const Color(0xFFD4AF37).withAlpha(120)),
-                                                    ),
-                                                    child: Text(
-                                                      a.providerName,
-                                                      style: const TextStyle(
-                                                        fontSize: 9.5,
-                                                        fontWeight: FontWeight.w700,
-                                                        color: Color(0xFFF5D77F),
+                                                if (_providers.length > 1)
+                                                  Positioned(
+                                                    top: 6,
+                                                    left: 6,
+                                                    child: Container(
+                                                      padding: const EdgeInsets.symmetric(
+                                                          horizontal: 6, vertical: 2),
+                                                      decoration: BoxDecoration(
+                                                        color: Colors.black.withAlpha(185),
+                                                        borderRadius: BorderRadius.circular(6),
+                                                        border: Border.all(
+                                                            color: const Color(0xFFD4AF37).withAlpha(120)),
+                                                      ),
+                                                      child: Text(
+                                                        a.providerName,
+                                                        style: const TextStyle(
+                                                          fontSize: 9.5,
+                                                          fontWeight: FontWeight.w700,
+                                                          color: Color(0xFFF5D77F),
+                                                        ),
                                                       ),
                                                     ),
                                                   ),
-                                                ),
                                                 Positioned(
                                                   bottom: 6,
                                                   right: 6,
@@ -564,11 +482,11 @@ class _AnimeDetailScreenState extends State<AnimeDetailScreen> {
         _info = info;
         _loading = false;
       });
-    } catch (e) {
+    } catch (_) {
       if (!mounted) return;
       setState(() {
         _loading = false;
-        _error = e.toString().replaceFirst('Exception: ', '');
+        _error = 'Unable to load episodes. Tap Retry.';
       });
     }
   }
@@ -586,7 +504,7 @@ class _AnimeDetailScreenState extends State<AnimeDetailScreen> {
       if (!mounted) return;
       if (watch.streams.isEmpty) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('No direct ${useDub ? "DUB" : "SUB"} stream found for EP ${ep.numberLabel}')),
+          SnackBar(content: Text('No ${useDub ? "DUB" : "SUB"} stream available for EP ${ep.numberLabel}')),
         );
         return;
       }
@@ -609,7 +527,7 @@ class _AnimeDetailScreenState extends State<AnimeDetailScreen> {
             },
             qualityLabel: '${s.quality} (${s.server})',
             qualityRank: rank,
-            extraTags: useDub ? 'DUB DIRECT' : 'SUB DIRECT',
+            extraTags: useDub ? 'DUB' : 'SUB',
             sizeBytes: 0,
             directUrl: s.url,
             fileName: '${_info?.title ?? widget.card.title} - EP ${ep.numberLabel}.m3u8',
@@ -647,10 +565,10 @@ class _AnimeDetailScreenState extends State<AnimeDetailScreen> {
           phoneModel: widget.phoneModel,
         ),
       );
-    } catch (e) {
+    } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Stream Error: ${e.toString().replaceFirst("Exception: ", "")}')),
+        const SnackBar(content: Text('Could not start playback. Please try again.')),
       );
     } finally {
       if (mounted) setState(() => _resolvingStream = false);
@@ -686,7 +604,14 @@ class _AnimeDetailScreenState extends State<AnimeDetailScreen> {
                   children: [
                     Text(_error!, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white70)),
                     const SizedBox(height: 12),
-                    ElevatedButton(onPressed: _loadInfo, child: const Text('Retry')),
+                    ElevatedButton(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: const Color(0xFFD4AF37),
+                        foregroundColor: Colors.black,
+                      ),
+                      onPressed: _loadInfo,
+                      child: const Text('Retry', style: TextStyle(fontWeight: FontWeight.w800)),
+                    ),
                   ],
                 ),
               ),
@@ -749,7 +674,7 @@ class _AnimeDetailScreenState extends State<AnimeDetailScreen> {
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
                     const Text(
-                      'Episodes (Direct Play)',
+                      'Episodes',
                       style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: Colors.white),
                     ),
                     if (hasAnyDub)
@@ -822,7 +747,7 @@ class _AnimeDetailScreenState extends State<AnimeDetailScreen> {
                         child: CircularProgressIndicator(strokeWidth: 2.5, color: Color(0xFFD4AF37)),
                       ),
                       SizedBox(width: 12),
-                      Text('Fetching Direct Stream...', style: TextStyle(fontWeight: FontWeight.w800)),
+                      Text('Loading Episode...', style: TextStyle(fontWeight: FontWeight.w800)),
                     ],
                   ),
                 ),

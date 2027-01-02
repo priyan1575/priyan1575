@@ -1,6 +1,5 @@
 import 'dart:convert';
 import 'package:http/http.dart' as http;
-import 'package:shared_preferences/shared_preferences.dart';
 import '../main.dart';
 
 class AnimeProviderItem {
@@ -26,7 +25,9 @@ class AnimeProviderItem {
         icon: (j['icon'] ?? '').toString(),
         language: (j['language'] ?? 'en').toString(),
         engine: (j['engine'] ?? 'universal_anime').toString(),
-        priority: (j['priority'] is int) ? j['priority'] as int : int.tryParse('${j['priority']}') ?? 100,
+        priority: (j['priority'] is int)
+            ? j['priority'] as int
+            : int.tryParse('${j['priority']}') ?? 100,
       );
 }
 
@@ -235,33 +236,12 @@ class AnimeService {
   AnimeService._();
   static final AnimeService instance = AnimeService._();
 
-  static const String _prefKey = 'cinevault_anime_worker_url';
-  String _cachedBaseUrl = ANIME_WORKER_URL;
-
-  Future<String> getBaseUrl() async {
-    final prefs = await SharedPreferences.getInstance();
-    final saved = (prefs.getString(_prefKey) ?? '').trim();
-    if (saved.isNotEmpty) {
-      _cachedBaseUrl = _cleanUrl(saved);
-      return _cachedBaseUrl;
-    }
-    _cachedBaseUrl = _cleanUrl(ANIME_WORKER_URL);
-    return _cachedBaseUrl;
-  }
-
-  Future<void> setBaseUrl(String url) async {
-    final cleaned = _cleanUrl(url);
-    _cachedBaseUrl = cleaned;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_prefKey, cleaned);
-  }
-
-  String _cleanUrl(String u) => u.trim().replaceAll(RegExp(r'/+$'), '');
+  String get _baseUrl => ANIME_WORKER_URL.trim().replaceAll(RegExp(r'/+$'), '');
 
   Future<Map<String, dynamic>> _getJson(String path) async {
-    final base = await getBaseUrl();
-    if (base.isEmpty || base.contains('PASTE_YOUR_')) {
-      throw Exception('Anime Worker URL set pannala! Top-right ⚙️ icon click panni un Worker URL paste pannu.');
+    final base = _baseUrl;
+    if (base.isEmpty) {
+      throw Exception('Anime service is temporarily unavailable.');
     }
     final uri = Uri.parse('$base$path');
     final resp = await http.get(uri, headers: const {
@@ -269,10 +249,10 @@ class AnimeService {
     }).timeout(const Duration(seconds: 22));
     final body = jsonDecode(utf8.decode(resp.bodyBytes));
     if (body is! Map<String, dynamic>) {
-      throw Exception('Invalid JSON from Anime Worker');
+      throw Exception('Unable to load anime right now.');
     }
     if (resp.statusCode >= 400 || body['ok'] == false) {
-      throw Exception((body['error'] ?? 'HTTP ${resp.statusCode}').toString());
+      throw Exception('Unable to load anime right now. Please try again.');
     }
     return body;
   }
@@ -327,7 +307,7 @@ class AnimeService {
       '/api/app/info?provider=${Uri.encodeQueryComponent(provider)}&id=${Uri.encodeQueryComponent(id)}',
     );
     final raw = data['data'];
-    if (raw is! Map) throw Exception('Anime info empty');
+    if (raw is! Map) throw Exception('Anime details unavailable.');
     return AnimeDetailInfo.fromJson(Map<String, dynamic>.from(raw));
   }
 
@@ -341,7 +321,7 @@ class AnimeService {
       '&episodeId=${Uri.encodeQueryComponent(episodeId)}&dub=$dub',
     );
     final raw = data['data'];
-    if (raw is! Map) throw Exception('No stream sources returned');
+    if (raw is! Map) throw Exception('Stream currently unavailable.');
     return AnimeWatchResult.fromJson(Map<String, dynamic>.from(raw));
   }
 }
