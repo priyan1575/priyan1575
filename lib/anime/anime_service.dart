@@ -236,6 +236,11 @@ class AnimeService {
   AnimeService._();
   static final AnimeService instance = AnimeService._();
 
+  static const String _allAnimeApi = 'https://api.allanime.day/api';
+  static const String _allAnimeRef = 'https://allmanga.to/';
+  static const String _firefoxUa =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:121.0) Gecko/20100101 Firefox/121.0';
+
   String get _baseUrl => ANIME_WORKER_URL.trim().replaceAll(RegExp(r'/+$'), '');
 
   Future<Map<String, dynamic>> _getJson(String path) async {
@@ -316,12 +321,252 @@ class AnimeService {
     String episodeId, {
     bool dub = false,
   }) async {
-    final data = await _getJson(
-      '/api/app/watch?provider=${Uri.encodeQueryComponent(provider)}'
-      '&episodeId=${Uri.encodeQueryComponent(episodeId)}&dub=$dub',
+    Map<String, dynamic>? raw;
+    try {
+      final data = await _getJson(
+        '/api/app/watch?provider=${Uri.encodeQueryComponent(provider)}'
+        '&episodeId=${Uri.encodeQueryComponent(episodeId)}&dub=$dub',
+      );
+      if (data['data'] is Map) {
+        raw = Map<String, dynamic>.from(data['data'] as Map);
+      }
+    } catch (_) {
+      // Fall through to on-device residential IP resolver below
+    }
+
+    if (raw != null) {
+      final parsed = AnimeWatchResult.fromJson(raw);
+      if (parsed.streams.isNotEmpty) {
+        return parsed;
+      }
+    }
+
+    // Automatic On-Device Direct Resolver (uses user's clean Mobile/Wi-Fi IP -> bypasses datacenter NEED_CAPTCHA!)
+    String hintShowId = '';
+    String hintTitle = '';
+    String hintEp = '1';
+
+    final hint = (raw != null && raw['client_resolve'] is Map)
+        ? Map<String, dynamic>.from(raw['client_resolve'] as Map)
+        : null;
+
+    if (hint != null) {
+      hintShowId = (hint['allanime_id'] ?? '').toString();
+      hintTitle = (hint['title'] ?? '').toString();
+      hintEp = (hint['episode'] ?? '1').toString();
+    } else if (episodeId.startsWith('aa::')) {
+      final parts = episodeId.split('::');
+      if (parts.length >= 3) {
+        hintShowId = parts[1];
+        hintEp = parts[2];
+        if (parts.length >= 4) {
+          hintTitle = Uri.decodeComponent(parts[3]);
+        }
+      }
+    } else if (episodeId.startsWith('al::')) {
+      final parts = episodeId.split('::');
+      if (parts.length >= 4) {
+        hintEp = parts[2];
+        hintTitle = Uri.decodeComponent(parts[3]);
+      }
+    }
+
+    final localResult = await _resolveOnDeviceDirect(
+      provider: provider,
+      episodeId: episodeId,
+      showId: hintShowId,
+      title: hintTitle,
+      epNum: hintEp,
+      dub: dub,
     );
-    final raw = data['data'];
-    if (raw is! Map) throw Exception('Stream currently unavailable.');
-    return AnimeWatchResult.fromJson(Map<String, dynamic>.from(raw));
+    if (localResult != null && localResult.streams.isNotEmpty) {
+      return localResult;
+    }
+
+    return AnimeWatchResult(
+      provider: provider,
+      episodeId: episodeId,
+      audio: dub ? 'dub' : 'sub',
+      streams: const [],
+      subtitles: const [],
+    );
+  }
+
+  // ===========================================================================
+  // ON-DEVICE DIRECT STREAM RESOLVER (Residential IP — Bypasses Cloud Captcha!)
+  // ===========================================================================
+  static String _decodeAllAnimeHex(String encoded) {
+    if (encoded.isEmpty) return '';
+    if (encoded.startsWith('http')) return encoded;
+    if (!encoded.startsWith('--')) return encoded;
+    final hex = encoded.substring(2);
+    final sb = StringBuffer();
+    for (int i = 0; i + 1 < hex.length; i += 2) {
+      final b = int.tryParse(hex.substring(i, i + 2), radix: 16);
+      if (b != null) sb.writeCharCode(b ^ 56);
+    }
+    return sb.toString().replaceFirst('/clock', '/clock.json');
+  }
+
+  Future<Map<String, dynamic>?> _allAnimeGqlDirect(
+    String query,
+    Map<String, dynamic> variables,
+  ) async {
+    final uri = Uri.parse(
+      '$_allAnimeApi?variables=${Uri.encodeQueryComponent(jsonEncode(variables))}'
+      '&query=${Uri.encodeQueryComponent(query)}',
+    );
+    try {
+      final r = await http.get(uri, headers: const {
+        'User-Agent': _firefoxUa,
+        'Referer': _allAnimeRef,
+        'Accept': 'application/json, */*',
+      }).timeout(const Duration(seconds: 10));
+      if (r.statusCode == 200) {
+        final j = jsonDecode(utf8.decode(r.bodyBytes));
+        if (j is Map<String, dynamic> && j['data'] != null && j['errors'] == null) {
+          return j;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<String> _searchAllAnimeShowIdDirect(String title) async {
+    if (title.trim().isEmpty) return '';
+    const q = r'''query($search: SearchInput, $limit: Int, $page: Int, $translationType: VaildTranslationTypeEnumType, $countryOrigin: VaildCountryOriginEnumType) {
+      shows(search: $search, limit: $limit, page: $page, translationType: $translationType, countryOrigin: $countryOrigin) {
+        edges { _id name englishName }
+      }
+    }''';
+    final res = await _allAnimeGqlDirect(q, {
+      'search': {'allowAdult': false, 'allowUnknown': false, 'query': title.trim()},
+      'limit': 5,
+      'page': 1,
+      'translationType': 'sub',
+      'countryOrigin': 'ALL',
+    });
+    final edges = (res?['data']?['shows']?['edges'] is List)
+        ? res!['data']['shows']['edges'] as List
+        : const [];
+    if (edges.isNotEmpty && edges.first is Map) {
+      return (edges.first['_id'] ?? '').toString();
+    }
+    return '';
+  }
+
+  Future<AnimeWatchResult?> _resolveOnDeviceDirect({
+    required String provider,
+    required String episodeId,
+    required String showId,
+    required String title,
+    required String epNum,
+    required bool dub,
+  }) async {
+    try {
+      var targetShowId = showId.trim();
+      if (targetShowId.isEmpty && title.trim().isNotEmpty) {
+        targetShowId = await _searchAllAnimeShowIdDirect(title);
+      }
+      if (targetShowId.isEmpty) return null;
+
+      const epQuery = r'''query($showId: String!, $translationType: VaildTranslationTypeEnumType!, $episodeString: String!) {
+        episode(showId: $showId, translationType: $translationType, episodeString: $episodeString) {
+          episodeString
+          sourceUrls
+        }
+      }''';
+      final data = await _allAnimeGqlDirect(epQuery, {
+        'showId': targetShowId,
+        'translationType': dub ? 'dub' : 'sub',
+        'episodeString': epNum,
+      });
+
+      final rawSources = (data?['data']?['episode']?['sourceUrls'] is List)
+          ? data!['data']['episode']['sourceUrls'] as List
+          : const [];
+      if (rawSources.isEmpty) return null;
+
+      final candidates = rawSources
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .where((e) => (e['sourceUrl'] ?? '').toString().isNotEmpty)
+          .toList()
+        ..sort((a, b) {
+          final pa = (a['priority'] is num) ? (a['priority'] as num).toDouble() : 0.0;
+          final pb = (b['priority'] is num) ? (b['priority'] as num).toDouble() : 0.0;
+          return pb.compareTo(pa);
+        });
+
+      final streams = <AnimeDirectStream>[];
+      final subtitles = <Map<String, String>>[];
+
+      await Future.wait(candidates.take(7).map((src) async {
+        try {
+          var decoded = _decodeAllAnimeHex((src['sourceUrl'] ?? '').toString());
+          if (decoded.startsWith('/')) {
+            decoded = 'https://allanime.day$decoded';
+          }
+          final serverName = (src['sourceName'] ?? 'Direct').toString();
+
+          if (decoded.contains('clock.json')) {
+            final r = await http.get(Uri.parse(decoded), headers: const {
+              'User-Agent': _firefoxUa,
+              'Referer': _allAnimeRef,
+            }).timeout(const Duration(seconds: 9));
+            if (r.statusCode != 200) return;
+            final j = jsonDecode(utf8.decode(r.bodyBytes));
+            if (j is! Map) return;
+            final links = (j['links'] is List) ? j['links'] as List : const [];
+            for (final item in links) {
+              if (item is! Map) continue;
+              final linkUrl = (item['link'] ?? '').toString();
+              if (linkUrl.isEmpty) continue;
+              final hdrMap = (item['headers'] is Map) ? item['headers'] as Map : const {};
+              final ref = (hdrMap['Referer'] ?? _allAnimeRef).toString();
+              final isHls = item['hls'] == true || linkUrl.toLowerCase().contains('.m3u8');
+              streams.add(AnimeDirectStream(
+                url: linkUrl,
+                quality: (item['resolutionStr'] ?? 'Auto').toString(),
+                isM3U8: isHls,
+                server: serverName,
+                headers: {'Referer': ref, 'User-Agent': _firefoxUa},
+              ));
+              final rawSubs = (item['subtitles'] is List) ? item['subtitles'] as List : const [];
+              for (final sub in rawSubs) {
+                if (sub is Map && (sub['src'] ?? '').toString().isNotEmpty) {
+                  subtitles.add({
+                    'lang': (sub['lang'] ?? sub['label'] ?? 'English').toString(),
+                    'url': sub['src'].toString(),
+                  });
+                }
+              }
+            }
+          } else if (RegExp(r'\.(m3u8|mp4)(\?|$)', caseSensitive: false).hasMatch(decoded)) {
+            streams.add(AnimeDirectStream(
+              url: decoded,
+              quality: 'Auto',
+              isM3U8: decoded.toLowerCase().contains('.m3u8'),
+              server: serverName,
+              headers: const {'Referer': _allAnimeRef, 'User-Agent': _firefoxUa},
+            ));
+          }
+        } catch (_) {}
+      }));
+
+      final seen = <String>{};
+      final unique = streams.where((s) => seen.add(s.url)).toList()
+        ..sort((a, b) => (b.isM3U8 ? 1 : 0).compareTo(a.isM3U8 ? 1 : 0));
+
+      return AnimeWatchResult(
+        provider: provider,
+        episodeId: episodeId,
+        audio: dub ? 'dub' : 'sub',
+        streams: unique,
+        subtitles: subtitles,
+      );
+    } catch (_) {
+      return null;
+    }
   }
 }
