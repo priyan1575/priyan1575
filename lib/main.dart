@@ -21,9 +21,11 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import 'player/cine_player_screen.dart';
+import 'anime/anime_screen.dart';
 
 // ================= CONFIG =================
 const String WORKER_URL = 'https://cinevault-v10.bentenallseries.workers.dev';
+const String ANIME_WORKER_URL = 'https://anime-repo-engine.bentenallseries.workers.dev';
 const String APP_VERSION = '11.3.9';
 // ==========================================
 
@@ -8063,6 +8065,11 @@ class _MainShellState extends State<MainShell> {
     final pages = [
       _buildHome(),
       _buildSearch(),
+      AnimeScreen(
+        deviceId: widget.deviceId,
+        userName: widget.userName,
+        phoneModel: widget.phoneModel,
+      ),
       DownloadsTab(
         deviceId: widget.deviceId,
         userName: widget.userName,
@@ -9171,6 +9178,7 @@ class _LiquidGlassDock extends StatelessWidget {
   static const List<_DockEntry> _items = [
     _DockEntry(Icons.home_rounded, 'Home'),
     _DockEntry(Icons.search_rounded, 'Search'),
+    _DockEntry(Icons.auto_awesome_rounded, 'Anime'),
     _DockEntry(Icons.download_for_offline_rounded, 'Vault'),
     _DockEntry(Icons.tune_rounded, 'Settings'),
   ];
@@ -9249,6 +9257,7 @@ class _TvDesktopSidebar extends StatelessWidget {
   static const List<_DockEntry> _items = [
     _DockEntry(Icons.home_rounded, 'Home'),
     _DockEntry(Icons.search_rounded, 'Search'),
+    _DockEntry(Icons.auto_awesome_rounded, 'Anime'),
     _DockEntry(Icons.download_for_offline_rounded, 'Vault'),
     _DockEntry(Icons.tune_rounded, 'Settings'),
   ];
